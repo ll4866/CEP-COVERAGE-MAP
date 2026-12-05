@@ -1,0 +1,18 @@
+
+# Original and processed datasets
+data/source/*
+data/processed/*
+
+# Keep folder documentation
+!data/source/README.md
+!data/processed/README.md
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Temporary files
+*.tmp
+*.log
