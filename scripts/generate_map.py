@@ -1,62 +1,138 @@
-import math
-from collections import deque
-from shapely import STRtree
-from shapely.geometry import Point
-
 import json
-import sqlite3
 import math
+import sqlite3
+from collections import defaultdict
 from pathlib import Path
 
-from shapely.geometry import MultiPoint, mapping
-from shapely import concave_hull
+from shapely.geometry import (
+    Point,
+    MultiPoint,
+    MultiPolygon,
+    Polygon,
+    mapping,
+    box
+)
+from shapely import concave_hull, STRtree, make_valid
+from shapely.ops import unary_union, voronoi_diagram
 
 
 # ==========================================
-# SETTINGS - CHANGE THESE TO TEST ACCURACY
+# SETTINGS
 # ==========================================
 
-DISTANCE_TOLERANCE_M = 1000
-# Distance between neighbouring points for clustering.
-# Try: 500, 1000, 1500, 2000, 3000
-
-MIN_CLUSTER_POINTS = 20
-# Minimum number of distinct coordinates to keep a cluster.
-# Try: 10, 20, 50, 100
-
+# Controls polygon shape only.
 HULL_RATIO = 0.15
-# Controls how tightly the polygon follows the points.
-# Lower = tighter and more detailed.
-# Higher = smoother and closer to a convex hull.
-# Try: 0.10, 0.15, 0.25, 0.40
 
+# ==========================================
+# FINAL COVERAGE CLEANUP
+# ==========================================
+
+# Keep the two largest coverage areas per base.
+MAX_COVERAGE_AREAS = 2
+
+# Remove narrow extensions and thin connections.
+CLEANUP_BUFFER_DEGREES = 0.0015
+
+# Merge practically identical address coordinates.
 COORDINATE_PRECISION = 4
-# Coordinates are rounded to this many decimal places
-# to reduce duplicate and nearly identical points.
-
 
 # ==========================================
-# PATHS
+# DELIVERY FREQUENCY AND DISTANCE RULES
 # ==========================================
 
+MINIMUM_DELIVERIES_TO_KEEP = 2
+
+LOW_FREQUENCY_MAX_DELIVERIES = 5
+
+LOW_FREQUENCY_MAX_DISTANCE_KM = 50
+
+# 6+ deliveries: no distance restriction.
+
+EARTH_RADIUS_KM = 6371.0088
+
+# SQLite
+SQL_CHUNK_SIZE = 800
+PROGRESS_EVERY = 100_000
+
+# ==========================================
+# FINAL BORDER CEP RECOVERY
+# ==========================================
+
+# Only recover address points close to existing coverage.
+# Approximately 200 metres at São Paulo's latitude.
+BORDER_RECOVERY_MAX_DISTANCE = 0.002
+
+# Small coverage area around each recovered address point.
+# Approximately 25-30 metres.
+BORDER_RECOVERY_BUFFER = 0.00025
+
+# Paths
 ROOT = Path(__file__).resolve().parents[1]
 
 DATABASE = ROOT / "data" / "processed" / "cnefe_sp.sqlite"
 BASES_FILE = ROOT / "data" / "bases.json"
 OUTPUT_FILE = ROOT / "dados.json"
 
-EARTH_RADIUS_M = 6371000
+
+# ==========================================
+# CEP NORMALIZATION
+# ==========================================
+
+def normalize_cep(value):
+
+    digits = "".join(
+        c for c in str(value)
+        if c.isdigit()
+    )
+
+    if len(digits) == 7:
+        digits = digits.zfill(8)
+
+    if len(digits) != 8:
+        return None
+
+    return digits
 
 
 # ==========================================
-# DATABASE FUNCTIONS
+# DISTANCE CALCULATION
 # ==========================================
 
-def get_base_location(cursor, cep):
+def haversine_km(lat1, lon1, lat2, lon2):
+
+    lat1 = math.radians(lat1)
+    lon1 = math.radians(lon1)
+
+    lat2 = math.radians(lat2)
+    lon2 = math.radians(lon2)
+
+    delta_lat = lat2 - lat1
+    delta_lon = lon2 - lon1
+
+    a = (
+        math.sin(delta_lat / 2) ** 2
+        + math.cos(lat1)
+        * math.cos(lat2)
+        * math.sin(delta_lon / 2) ** 2
+    )
+
+    c = 2 * math.asin(math.sqrt(a))
+
+    return EARTH_RADIUS_KM * c
+
+
+# ==========================================
+# DATABASE LOOKUPS
+# ==========================================
+
+def get_cep_location(cursor, cep):
 
     result = cursor.execute(
         """
-        SELECT AVG(longitude), AVG(latitude), COUNT(*)
+        SELECT
+            AVG(longitude),
+            AVG(latitude),
+            COUNT(*)
         FROM addresses
         WHERE cep = ?
           AND longitude IS NOT NULL
@@ -65,411 +141,1927 @@ def get_base_location(cursor, cep):
         (cep,)
     ).fetchone()
 
-    if not result or result[2] == 0:
+    if not result or not result[2]:
         return None
 
-    return [result[0], result[1]]
+    return {
+        "longitude": float(result[0]),
+        "latitude": float(result[1]),
+        "addresses": int(result[2])
+    }
 
 
-def get_delivery_points(cursor, ceps):
+def get_address_points(cursor, ceps):
 
-    points = set()
-    matched_ceps = []
-    unmatched_ceps = []
+    """
+    Read all available CNEFE coordinates for assigned CEPs.
 
-    for cep in ceps:
+    Coordinates are grouped by rounded longitude/latitude.
+    Each point retains the CEPs represented at that location.
+    """
 
-        cursor.execute(
-            """
-            SELECT longitude, latitude
+    coordinate_to_ceps = {}
+
+    rows_read = 0
+
+    ceps = sorted(set(ceps))
+
+    for start in range(0, len(ceps), SQL_CHUNK_SIZE):
+
+        chunk = ceps[start:start + SQL_CHUNK_SIZE]
+
+        placeholders = ",".join(
+            "?" for _ in chunk
+        )
+
+        query = f"""
+            SELECT cep, longitude, latitude
             FROM addresses
-            WHERE cep = ?
+            WHERE cep IN ({placeholders})
               AND longitude IS NOT NULL
               AND latitude IS NOT NULL
-            """,
-            (cep,)
-        )
+        """
 
-        found = False
+        cursor.execute(query, chunk)
 
-        for longitude, latitude in cursor:
+        while True:
 
-            found = True
+            rows = cursor.fetchmany(50_000)
 
-            # Remove excessive coordinate precision
-            longitude = round(
-                float(longitude), COORDINATE_PRECISION
-            )
-            latitude = round(
-                float(latitude), COORDINATE_PRECISION
-            )
+            if not rows:
+                break
 
-            points.add((longitude, latitude))
+            for cep, lon, lat in rows:
 
-        if found:
-            matched_ceps.append(cep)
-        else:
-            unmatched_ceps.append(cep)
+                rows_read += 1
 
-    return list(points), matched_ceps, unmatched_ceps
+                cep = normalize_cep(cep)
 
-
-# ==========================================
-# CLUSTERING FUNCTION
-# ==========================================
-
-
-import math
-from collections import defaultdict, deque
-
-
-def cluster_points(points):
-
-    if len(points) < 3:
-        return [], len(points)
-
-    CELL_SIZE_M = 200
-    EARTH_RADIUS = 6371000
-
-    MIN_SAMPLES = 5
-
-    print(f"Aggregating {len(points):,} addresses into 200m cells...")
-
-    # Project longitude/latitude into approximate metres.
-    mean_lat = math.radians(
-        sum(lat for lon, lat in points) / len(points)
-    )
-
-    cos_lat = math.cos(mean_lat)
-
-    # Aggregate addresses into grid cells.
-    cells = defaultdict(lambda: [0.0, 0.0, 0])
-
-    for lon, lat in points:
-
-        x = math.radians(lon) * EARTH_RADIUS * cos_lat
-        y = math.radians(lat) * EARTH_RADIUS
-
-        ix = math.floor(x / CELL_SIZE_M)
-        iy = math.floor(y / CELL_SIZE_M)
-
-        cells[(ix, iy)][0] += x
-        cells[(ix, iy)][1] += y
-        cells[(ix, iy)][2] += 1
-
-    print(f"Occupied cells: {len(cells):,}")
-    print("Clustering occupied cells...")
-
-    # Calculate the representative coordinate of each cell.
-    cell_centers = {}
-
-    for key, values in cells.items():
-
-        x = values[0] / values[2]
-        y = values[1] / values[2]
-
-        cell_centers[key] = (x, y)
-
-    # Find neighboring occupied cells efficiently.
-    search_radius = math.ceil(DISTANCE_TOLERANCE_M / CELL_SIZE_M)
-
-    neighbor_cache = {}
-
-    def get_neighbors(key):
-
-        if key in neighbor_cache:
-            return neighbor_cache[key]
-
-        ix, iy = key
-        x1, y1 = cell_centers[key]
-
-        neighbors = []
-
-        for dx in range(-search_radius, search_radius + 1):
-            for dy in range(-search_radius, search_radius + 1):
-
-                other = (ix + dx, iy + dy)
-
-                if other not in cell_centers:
+                if cep is None:
                     continue
 
-                x2, y2 = cell_centers[other]
-
-                distance_squared = (
-                    (x2 - x1) ** 2 +
-                    (y2 - y1) ** 2
+                key = (
+                    round(float(lon), COORDINATE_PRECISION),
+                    round(float(lat), COORDINATE_PRECISION)
                 )
 
-                if distance_squared <= DISTANCE_TOLERANCE_M ** 2:
-                    neighbors.append(other)
+                coordinate_to_ceps.setdefault(
+                    key,
+                    set()
+                ).add(cep)
 
-        neighbor_cache[key] = neighbors
+            if (
+                rows_read
+                and rows_read % PROGRESS_EVERY < 50_000
+            ):
 
-        return neighbors
+                print(
+                    f"    Read {rows_read:,} address records...",
+                    flush=True
+                )
 
-    UNVISITED = -2
-    NOISE = -1
+    points = []
 
-    labels = {key: UNVISITED for key in cells}
+    for (lon, lat), point_ceps in coordinate_to_ceps.items():
 
-    cluster_id = 0
+        points.append({
+            "longitude": lon,
+            "latitude": lat,
+            "ceps": point_ceps
+        })
 
-    for key in cells:
+    return points, rows_read
 
-        if labels[key] != UNVISITED:
-            continue
 
-        neighbors = get_neighbors(key)
+# ==========================================
+# DELIVERY DATA VALIDATION
+# ==========================================
 
-        if len(neighbors) < MIN_SAMPLES:
-            labels[key] = NOISE
-            continue
+def load_delivery_counts(bases):
 
-        labels[key] = cluster_id
+    counts_by_cep = defaultdict(dict)
 
-        queue = deque(
-            other for other in neighbors if other != key
+    invalid_entries = []
+
+    for base in bases:
+
+        name = base["name"]
+
+        if "deliveries" not in base:
+
+            raise ValueError(
+                f"{name}: missing 'deliveries'. "
+                "Update bases.json to the required format."
+            )
+
+        for item in base["deliveries"]:
+
+            cep = normalize_cep(item.get("cep"))
+
+            if cep is None:
+
+                invalid_entries.append(
+                    (name, item.get("cep"))
+                )
+
+                continue
+
+            count = item.get("count")
+
+            if (
+                isinstance(count, bool)
+                or not isinstance(count, int)
+                or count < 0
+            ):
+
+                raise ValueError(
+                    f"Invalid delivery count for "
+                    f"{name}, CEP {cep}: {count}"
+                )
+
+            counts_by_cep[cep][name] = (
+                counts_by_cep[cep].get(name, 0)
+                + count
+            )
+
+    if invalid_entries:
+
+        print("\nWARNING: Invalid CEP entries:")
+
+        for name, cep in invalid_entries[:20]:
+            print(f"    {name}: {cep}")
+
+        print(
+            f"    Total invalid entries: "
+            f"{len(invalid_entries):,}"
         )
 
-        queued = set(queue)
+    return counts_by_cep, invalid_entries
 
-        while queue:
 
-            other = queue.popleft()
+# ==========================================
+# LOAD PHYSICAL BASE LOCATIONS
+# ==========================================
 
-            if labels[other] == NOISE:
-                labels[other] = cluster_id
-                continue
+def load_base_locations(cursor, bases):
 
-            if labels[other] != UNVISITED:
-                continue
+    """
+    Physical base locations are used for:
+    - Base markers.
+    - The 60 km distance check.
 
-            labels[other] = cluster_id
+    They do NOT determine coverage ownership.
+    """
 
-            other_neighbors = get_neighbors(other)
+    base_locations = {}
 
-            if len(other_neighbors) >= MIN_SAMPLES:
+    for base in bases:
 
-                for candidate in other_neighbors:
+        name = base["name"]
 
-                    if labels[candidate] in (UNVISITED, NOISE):
+        cep = normalize_cep(
+            base.get("base_cep")
+        )
 
-                        if candidate not in queued:
-                            queue.append(candidate)
-                            queued.add(candidate)
+        if not cep:
 
-        cluster_id += 1
+            raise ValueError(
+                f"Invalid physical location CEP for {name}."
+            )
 
-        if cluster_id % 10 == 0:
-            print(f"Clusters identified: {cluster_id}")
+        location = get_cep_location(cursor, cep)
 
-    # Assemble clusters in one pass.
-    grouped_cells = defaultdict(list)
+        if not location:
 
-    for key, label in labels.items():
+            raise ValueError(
+                f"Could not locate physical CEP "
+                f"{cep} for {name}."
+            )
 
-        if label >= 0:
-            grouped_cells[label].append(key)
+        base_locations[name] = location
 
-    clusters = []
+        print(
+            f"{name}: CEP {cep} | "
+            f"{location['longitude']:.5f}, "
+            f"{location['latitude']:.5f}"
+        )
 
-    retained_addresses = 0
+    return base_locations
 
-    for keys in grouped_cells.values():
 
-        if len(keys) < MIN_CLUSTER_POINTS:
+# ==========================================
+# ASSIGN CEP OWNERSHIP BY FREQUENCY
+# ==========================================
+
+def assign_cep_ownership(
+    cursor,
+    counts_by_cep,
+    base_locations
+):
+
+    """
+    OWNERSHIP RULES:
+
+    1. Compare delivery counts across all bases.
+    2. Highest count wins.
+    3. Tied highest count: leave unassigned.
+    4. Highest count below 2: exclude.
+    5. Highest count 2-5: require distance <= 60 km.
+    6. Highest count 6+: no distance restriction.
+
+    Ownership is decided BEFORE distance filtering.
+
+    A CEP that fails its winning base's distance check
+    is excluded entirely, never reassigned.
+
+    Geometry never changes CEP ownership.
+    """
+
+    assigned = defaultdict(list)
+
+    low_frequency = []
+    tied = []
+    distance_filtered = []
+    distance_unavailable = []
+
+    location_cache = {}
+
+    for cep, base_counts in sorted(counts_by_cep.items()):
+
+        if not base_counts:
             continue
 
-        cluster = []
+        highest_count = max(base_counts.values())
 
-        for key in keys:
+        if highest_count < MINIMUM_DELIVERIES_TO_KEEP:
 
-            x, y = cell_centers[key]
+            low_frequency.append({
+                "cep": cep,
+                "counts": dict(base_counts)
+            })
 
-            lon = math.degrees(x / (EARTH_RADIUS * cos_lat))
-            lat = math.degrees(y / EARTH_RADIUS)
+            continue
 
-            cluster.append((lon, lat))
+        winners = sorted(
+            name
+            for name, count in base_counts.items()
+            if count == highest_count
+        )
 
-            retained_addresses += cells[key][2]
+        if len(winners) > 1:
 
-        clusters.append(cluster)
+            tied.append({
+                "cep": cep,
+                "count": highest_count,
+                "bases": winners
+            })
 
-    excluded_addresses = len(points) - retained_addresses
+            continue
 
-    print(f"Clusters retained: {len(clusters)}")
-    print(f"Occupied cells retained: {sum(len(c) for c in clusters):,}")
-    print(f"Addresses represented in retained cells: {retained_addresses:,}")
-    print(f"Addresses excluded: {excluded_addresses:,}")
+        owner = winners[0]
 
-    return clusters, excluded_addresses
+        # Distance check for 2-5 deliveries.
+        if (
+            MINIMUM_DELIVERIES_TO_KEEP
+            <= highest_count
+            <= LOW_FREQUENCY_MAX_DELIVERIES
+        ):
+
+            if cep not in location_cache:
+
+                location_cache[cep] = get_cep_location(
+                    cursor,
+                    cep
+                )
+
+            cep_location = location_cache[cep]
+
+            if cep_location is None:
+
+                distance_unavailable.append({
+                    "cep": cep,
+                    "count": highest_count,
+                    "base": owner
+                })
+
+                continue
+
+            base_location = base_locations[owner]
+
+            distance = haversine_km(
+                cep_location["latitude"],
+                cep_location["longitude"],
+                base_location["latitude"],
+                base_location["longitude"]
+            )
+
+            if distance > LOW_FREQUENCY_MAX_DISTANCE_KM:
+
+                distance_filtered.append({
+                    "cep": cep,
+                    "count": highest_count,
+                    "base": owner,
+                    "distance_km": round(distance, 2)
+                })
+
+                continue
+
+        assigned[owner].append({
+            "cep": cep,
+            "count": highest_count,
+            "all_counts": dict(base_counts)
+        })
+
+    return (
+        assigned,
+        low_frequency,
+        tied,
+        distance_filtered,
+        distance_unavailable
+    )
 
 
 # ==========================================
-# POLYGON FUNCTION
+# GEOMETRY HELPERS
 # ==========================================
 
-def create_polygon(points):
+def polygon_only(geometry):
+
+    if geometry is None or geometry.is_empty:
+        return []
+
+    if geometry.geom_type == "Polygon":
+        return [geometry]
+
+    if geometry.geom_type == "MultiPolygon":
+        return list(geometry.geoms)
+
+    if hasattr(geometry, "geoms"):
+
+        result = []
+
+        for part in geometry.geoms:
+            result.extend(polygon_only(part))
+
+        return result
+
+    return []
+
+
+def clean_coverage_geometry(
+    geometry,
+    max_areas=MAX_COVERAGE_AREAS,
+    cleanup_buffer=CLEANUP_BUFFER_DEGREES
+):
+    """
+    Remove small fragments and narrow extensions.
+    Keep the two largest disconnected coverage areas.
+    Does not change CEP ownership.
+    """
+
+    if geometry is None or geometry.is_empty:
+        return None
+
+    original_parts = polygon_only(geometry)
+
+    if not original_parts:
+        return None
+
+    # Remove narrow extensions and thin connections.
+    cleaned = geometry.buffer(-cleanup_buffer)
+
+    if cleaned.is_empty:
+        cleaned_parts = original_parts
+    else:
+        cleaned = cleaned.buffer(cleanup_buffer)
+
+        if not cleaned.is_valid:
+            cleaned = make_valid(cleaned)
+
+        cleaned_parts = polygon_only(cleaned)
+
+        if not cleaned_parts:
+            cleaned_parts = original_parts
+
+    # Sort by area, largest first.
+    cleaned_parts.sort(
+        key=lambda polygon: polygon.area,
+        reverse=True
+    )
+
+    # Keep only the two largest areas.
+    selected_parts = cleaned_parts[:max_areas]
+
+    if not selected_parts:
+        return None
+
+    # Fill all interior holes using the same base's coverage.
+    filled_parts = [
+        Polygon(part.exterior)
+        for part in selected_parts
+    ]
+
+    if len(filled_parts) == 1:
+        return filled_parts[0]
+
+    return MultiPolygon(filled_parts)
+
+def make_coverage_geometry(points):
+
+    """
+    Create the initial hull using all available address
+    coordinates belonging to the base's assigned CEPs.
+
+    No clustering or largest-area selection.
+    """
 
     if len(points) < 3:
         return None
 
-    geometry = MultiPoint(points)
+    multipoint = MultiPoint([
+        (
+            item["longitude"],
+            item["latitude"]
+        )
+        for item in points
+    ])
 
-    polygon = concave_hull(
-        geometry,
+    if multipoint.is_empty:
+        return None
+
+    hull = concave_hull(
+        multipoint,
         ratio=HULL_RATIO,
         allow_holes=False
     )
 
-    if polygon.geom_type not in ("Polygon", "MultiPolygon"):
+    if hull.is_empty:
         return None
 
-    if polygon.is_empty or polygon.area == 0:
+    if not hull.is_valid:
+        hull = hull.buffer(0)
+
+    parts = polygon_only(hull)
+
+    if not parts:
         return None
 
-    return mapping(polygon)
+    if len(parts) == 1:
+        return parts[0]
+
+    return MultiPolygon(parts)
 
 
 # ==========================================
-# MAIN PROCESS
+# BUILD ADDRESS-BASED OWNERSHIP SEEDS
+# ==========================================
+
+def build_address_seed_owners(
+    points_by_base,
+    assigned
+):
+
+    """
+    Each unique address coordinate becomes a geographical
+    reference point for the base owning its CEP.
+
+    If multiple bases have CEPs represented at exactly the
+    same rounded coordinate:
+
+    - Compare their highest delivery frequencies.
+    - The base with the highest frequency owns that point.
+    - If the highest frequencies are tied, the point is
+      marked unassigned for manual review.
+
+    This is NOT based on physical base locations.
+    """
+
+    coordinate_candidates = defaultdict(dict)
+
+    for name, points in points_by_base.items():
+
+        counts_by_cep = {
+            item["cep"]: item["count"]
+            for item in assigned.get(name, [])
+        }
+
+        for point in points:
+
+            coordinate = (
+                point["longitude"],
+                point["latitude"]
+            )
+
+            highest_count_here = max(
+                (
+                    counts_by_cep.get(cep, 0)
+                    for cep in point["ceps"]
+                ),
+                default=0
+            )
+
+            if highest_count_here <= 0:
+                continue
+
+            previous = coordinate_candidates[
+                coordinate
+            ].get(name, 0)
+
+            coordinate_candidates[
+                coordinate
+            ][name] = max(
+                previous,
+                highest_count_here
+            )
+
+    seed_owners = {}
+
+    tied_coordinates = 0
+
+    for coordinate, base_counts in coordinate_candidates.items():
+
+        highest_count = max(base_counts.values())
+
+        winners = [
+            name
+            for name, count in base_counts.items()
+            if count == highest_count
+        ]
+
+        if len(winners) > 1:
+
+            seed_owners[coordinate] = None
+
+            tied_coordinates += 1
+
+        else:
+
+            seed_owners[coordinate] = winners[0]
+
+    return seed_owners, tied_coordinates
+
+
+# ==========================================
+# ADDRESS-BASED VORONOI PARTITION
+# ==========================================
+
+def build_non_overlapping_coverage(
+    base_hulls,
+    seed_owners,
+    names
+):
+    """
+    Divide the combined coverage area using delivery-address
+    coordinates as Voronoi reference points.
+
+    Physical base locations do not determine coverage ownership.
+    """
+
+    if not base_hulls:
+        raise ValueError("No initial coverage hulls are available.")
+
+    combined_coverage = unary_union(
+        list(base_hulls.values())
+    )
+
+    if not combined_coverage.is_valid:
+        combined_coverage = make_valid(combined_coverage)
+
+    coverage_parts = polygon_only(combined_coverage)
+
+    if not coverage_parts:
+        raise ValueError("Combined coverage geometry is empty.")
+
+    combined_coverage = unary_union(coverage_parts)
+
+    coordinates = list(seed_owners.keys())
+
+    if not coordinates:
+        raise ValueError(
+            "No address coordinates are available for the partition."
+        )
+
+    # Do not allow seeds belonging to bases without a hull
+    # to take territory away from bases that have a hull.
+    active_coordinates = [
+        coordinate
+        for coordinate in coordinates
+        if seed_owners[coordinate] in base_hulls
+    ]
+
+    if not active_coordinates:
+        raise ValueError("No usable address seeds belong to active bases.")
+
+    seed_points = [
+        Point(lon, lat)
+        for lon, lat in active_coordinates
+    ]
+
+    print(f"\nUnique active address-coordinate seeds: {len(seed_points):,}")
+    print("Creating address-based Voronoi territories...")
+
+    if len(seed_points) == 1:
+        owner = seed_owners[active_coordinates[0]]
+
+        final_polygons = {
+            name: None for name in names
+        }
+
+        final_polygons[owner] = combined_coverage
+
+        return final_polygons, 0
+
+    minx, miny, maxx, maxy = combined_coverage.bounds
+
+    span = max(maxx - minx, maxy - miny, 0.01)
+    margin = span * 0.1 + 0.01
+
+    envelope = box(
+        minx - margin,
+        miny - margin,
+        maxx + margin,
+        maxy + margin
+    )
+
+    diagram = voronoi_diagram(
+        MultiPoint(seed_points),
+        envelope=envelope,
+        edges=False
+    )
+
+    print(f"Voronoi cells generated: {len(diagram.geoms):,}")
+
+    tree = STRtree(seed_points)
+
+    cells_by_base = {
+        name: [] for name in names
+    }
+
+    unassigned_cells = 0
+    processed_cells = 0
+
+    # Process each Voronoi cell exactly once.
+    for cell in diagram.geoms:
+
+        if cell.is_empty:
+            continue
+
+        if not cell.is_valid:
+            cell = make_valid(cell)
+
+        cell_parts = polygon_only(cell)
+
+        if not cell_parts:
+            continue
+
+        for part in cell_parts:
+
+            if part.is_empty:
+                continue
+
+            representative = part.representative_point()
+
+            seed_index = int(
+                tree.nearest(representative)
+            )
+
+            coordinate = active_coordinates[seed_index]
+            owner = seed_owners[coordinate]
+
+            if owner is None:
+                unassigned_cells += 1
+
+            elif owner in cells_by_base:
+                cells_by_base[owner].append(part)
+
+        processed_cells += 1
+
+        if processed_cells % 10_000 == 0:
+            print(
+                f"    Processed {processed_cells:,} "
+                "Voronoi cells...",
+                flush=True
+            )
+
+    print("\nCombining address territories by base...")
+
+    final_polygons = {}
+
+    for name in names:
+
+        owned_cells = cells_by_base[name]
+
+        if not owned_cells:
+            final_polygons[name] = None
+            print(f"{name}: no address territory available")
+            continue
+
+        valid_parts = []
+
+        for cell in owned_cells:
+
+            if not cell.is_valid:
+                cell = make_valid(cell)
+
+            valid_parts.extend(polygon_only(cell))
+
+        if not valid_parts:
+            final_polygons[name] = None
+            print(f"{name}: no valid polygon cells remain")
+            continue
+
+        territory = unary_union(valid_parts)
+
+        if not territory.is_valid:
+            territory = make_valid(territory)
+
+        final_geometry = territory.intersection(
+            combined_coverage
+        )
+
+        if not final_geometry.is_valid:
+            final_geometry = make_valid(final_geometry)
+
+        final_geometry = clean_coverage_geometry(
+            final_geometry
+        )
+
+        if final_geometry is None or final_geometry.is_empty:
+            final_polygons[name] = None
+            print(f"{name}: no polygon area remains after cleanup")
+            continue
+
+        final_polygons[name] = final_geometry
+
+        remaining_parts = len(
+            polygon_only(final_geometry)
+        )
+
+        print(
+            f"{name}: {remaining_parts} large coverage area(s)"
+        )
+
+    return final_polygons, unassigned_cells
+
+
+# ==========================================
+# FINAL BORDER CEP RECOVERY
+# ==========================================
+
+def recover_uncovered_border_ceps(
+    final_polygons,
+    points_by_base,
+    assigned,
+    seed_owners,
+    names
+):
+    """
+    Final recovery step.
+
+    1. Find assigned CEP address points outside all polygons.
+    2. Only consider points close to existing coverage.
+    3. Preserve the CEP's existing base ownership.
+    4. Add a small area around the uncovered address point.
+    5. Never overwrite coverage already belonging to another base.
+
+    Does not change CEP ownership or the original geometry cleanup.
+    """
+
+    print("\n======================================")
+    print("FINAL BORDER CEP RECOVERY")
+    print("======================================")
+
+    # Combine all existing polygons.
+    occupied = unary_union([
+        polygon
+        for polygon in final_polygons.values()
+        if polygon is not None and not polygon.is_empty
+    ])
+
+    recovered_counts = defaultdict(int)
+
+    for name in names:
+
+        points = points_by_base.get(name, [])
+
+        if not points:
+            continue
+
+        # CEPs already assigned to this base.
+        owned_ceps = {
+            item["cep"]
+            for item in assigned.get(name, [])
+        }
+
+        recovered_areas = []
+
+        for point_data in points:
+
+            lon = point_data["longitude"]
+            lat = point_data["latitude"]
+
+            coordinate = (lon, lat)
+
+            # Only recover coordinates whose existing
+            # address-seed ownership is this base.
+            if seed_owners.get(coordinate) != name:
+                continue
+
+            # Confirm that this point represents at least
+            # one CEP already assigned to this base.
+            if not point_data["ceps"].intersection(owned_ceps):
+                continue
+
+            point = Point(lon, lat)
+
+            # Already covered by any base.
+            if occupied.covers(point):
+                continue
+
+            # Do not recover distant uncovered points.
+            distance = occupied.distance(point)
+
+            if distance > BORDER_RECOVERY_MAX_DISTANCE:
+                continue
+
+            # Create a small patch around this address.
+            candidate = point.buffer(
+                BORDER_RECOVERY_BUFFER
+            )
+
+            # Keep only the portion not already covered.
+            patch = candidate.difference(occupied)
+
+            if patch.is_empty:
+                continue
+
+            if not patch.is_valid:
+                patch = make_valid(patch)
+
+            if patch.is_empty:
+                continue
+
+            recovered_areas.append(patch)
+
+            recovered_counts[name] += 1
+
+            # Immediately protect this recovered area
+            # from being assigned to another base.
+            occupied = unary_union([
+                occupied,
+                patch
+            ])
+
+        
+        # Add this base's recovered areas to its polygon.
+        if recovered_areas:
+
+            recovery_geometry = unary_union(
+                recovered_areas
+            )
+
+            current = final_polygons.get(name)
+
+            if current is not None:
+                final_polygons[name] = unary_union([
+                    current,
+                    recovery_geometry
+                ])
+            else:
+                final_polygons[name] = recovery_geometry
+
+            if not final_polygons[name].is_valid:
+                final_polygons[name] = make_valid(
+                    final_polygons[name]
+                )
+
+            # Smooth narrow connections and merge nearby patches.
+            final_polygons[name] = (
+                final_polygons[name]
+                .buffer(0.0005)
+                .buffer(-0.0005)
+            )
+
+            if not final_polygons[name].is_valid:
+                final_polygons[name] = make_valid(
+                    final_polygons[name]
+                )
+
+            final_polygons[name] = unary_union(
+                polygon_only(final_polygons[name])
+            )
+
+        print(
+            f"{name}: "
+            f"{recovered_counts[name]:,} "
+            "border address points recovered"
+        )
+
+    print("\nBorder CEP recovery completed.")
+
+    return final_polygons
+
+
+# ==========================================
+# FINAL ENCLOSED COVERAGE CORRECTION
+# ==========================================
+
+def correct_enclosed_coverage(final_polygons, names):
+    """
+    Final geometry-only correction.
+
+    Find disconnected coverage areas completely enclosed
+    inside another base's polygon exterior.
+
+    Remove the enclosed area from its current base
+    and transfer it to the surrounding base.
+
+    Does not change CEP ownership or delivery statistics.
+    """
+
+    print("\n======================================")
+    print("FINAL ENCLOSED COVERAGE CORRECTION")
+    print("======================================")
+
+    # Work from a snapshot so transfers do not affect
+    # the detection of other enclosed areas.
+    original_polygons = dict(final_polygons)
+
+    # Keep the polygon pieces that remain with each base.
+    kept_parts = {
+        name: []
+        for name in names
+    }
+
+    # Areas transferred to another base.
+    transfers = defaultdict(list)
+
+    # Build the exterior shells of every base polygon.
+    # Using the exterior shell means interior holes do
+    # not prevent us from detecting enclosed coverage.
+    shells_by_base = {}
+
+    for name in names:
+
+        geometry = original_polygons.get(name)
+
+        shells = []
+
+        if geometry is not None and not geometry.is_empty:
+
+            for part in polygon_only(geometry):
+
+                if not part.is_valid:
+                    part = make_valid(part)
+
+                for valid_part in polygon_only(part):
+
+                    shell = Polygon(
+                        valid_part.exterior
+                    )
+
+                    if not shell.is_empty:
+                        shells.append(shell)
+
+        shells_by_base[name] = shells
+
+    total_transferred = 0
+
+    # Examine every disconnected polygon piece.
+    for source_name in names:
+
+        geometry = original_polygons.get(source_name)
+
+        if geometry is None or geometry.is_empty:
+            continue
+
+        for part in polygon_only(geometry):
+
+            if part.is_empty:
+                continue
+
+            possible_owners = []
+
+            # Check whether another base completely
+            # surrounds this polygon piece.
+            for target_name in names:
+
+                if target_name == source_name:
+                    continue
+
+                for target_shell in shells_by_base[target_name]:
+
+                    if target_shell.covers(part):
+
+                        possible_owners.append({
+                            "name": target_name,
+                            "area": target_shell.area
+                        })
+
+            if not possible_owners:
+
+                # Not completely enclosed:
+                # preserve its original ownership.
+                kept_parts[source_name].append(part)
+
+                continue
+
+            # If multiple shells contain the area,
+            # choose the smallest enclosing shell.
+            possible_owners.sort(
+                key=lambda item: item["area"]
+            )
+
+            target_name = possible_owners[0]["name"]
+
+            transfers[target_name].append(part)
+
+            total_transferred += 1
+
+            print(
+                f"Transferred enclosed area: "
+                f"{source_name} -> {target_name}"
+            )
+
+    # Rebuild every base's geometry.
+    for name in names:
+
+        final_parts = (
+            kept_parts[name]
+            + transfers[name]
+        )
+
+        if not final_parts:
+
+            final_polygons[name] = None
+
+            continue
+
+        final_geometry = unary_union(final_parts)
+
+        if not final_geometry.is_valid:
+            final_geometry = make_valid(final_geometry)
+
+        final_polygons[name] = unary_union(
+            polygon_only(final_geometry)
+        )
+
+    print(
+        f"\nTotal enclosed areas transferred: "
+        f"{total_transferred:,}"
+    )
+
+    print("Enclosed coverage correction completed.")
+
+    return final_polygons
+
+# ==========================================
+# MAIN
 # ==========================================
 
 def main():
 
     print("\n======================================")
-    print("CEP COVERAGE MAP GENERATOR")
+    print("GENERATING CEP COVERAGE MAP")
     print("======================================")
 
-    print(f"\nDistance tolerance: {DISTANCE_TOLERANCE_M} m")
-    print(f"Minimum cluster points: {MIN_CLUSTER_POINTS}")
-    print(f"Hull ratio: {HULL_RATIO}")
-
     if not DATABASE.exists():
-        raise FileNotFoundError(f"Database not found: {DATABASE}")
+
+        raise FileNotFoundError(
+            f"Database not found: {DATABASE}"
+        )
 
     if not BASES_FILE.exists():
-        raise FileNotFoundError(f"Base configuration not found: {BASES_FILE}")
 
-    with open(BASES_FILE, "r", encoding="utf-8") as file:
+        raise FileNotFoundError(
+            f"bases.json not found: {BASES_FILE}"
+        )
+
+    with open(
+        BASES_FILE,
+        "r",
+        encoding="utf-8"
+    ) as file:
+
         data = json.load(file)
 
-    map_data = {
-        "type": "FeatureCollection",
-        "features": []
-    }
+    bases = data["bases"]
+
+    if not bases:
+        raise ValueError("No bases found.")
+
+    names = [
+        base["name"]
+        for base in bases
+    ]
+
+    if len(names) != len(set(names)):
+
+        raise ValueError(
+            "Duplicate base names found in bases.json."
+        )
+
+    period_days = data.get("period_days", 15)
+
+    print("\nSETTINGS")
+
+    print(f"Delivery period: {period_days} days")
+
+    print(
+        f"Minimum deliveries to keep: "
+        f"{MINIMUM_DELIVERIES_TO_KEEP}"
+    )
+
+    print(
+        f"Distance filter: "
+        f"{MINIMUM_DELIVERIES_TO_KEEP}-"
+        f"{LOW_FREQUENCY_MAX_DELIVERIES} deliveries "
+        f"must be within "
+        f"{LOW_FREQUENCY_MAX_DISTANCE_KM} km"
+    )
+
+    print("6+ deliveries: no distance restriction")
+
+    print("CEP ownership: highest delivery frequency")
+
+    print("Clustering: DISABLED")
+
+    print(f"Concave hull ratio: {HULL_RATIO}")
+
+    print(
+        "Overlap prevention: delivery-address "
+        "coordinate territories"
+    )
+
+    print(
+        f"Maximum coverage areas per base: "
+        f"{MAX_COVERAGE_AREAS}"
+    )
+
+    print(
+        f"Cleanup buffer: {CLEANUP_BUFFER_DEGREES}"
+    )
+    # --------------------------------------
+    # 1. READ DELIVERY COUNTS
+    # --------------------------------------
+
+    print("\n1. READING DELIVERY COUNTS")
+
+    counts_by_cep, invalid_entries = load_delivery_counts(
+        bases
+    )
+
+    print(
+        f"Unique CEPs in input: "
+        f"{len(counts_by_cep):,}"
+    )
+
+    # --------------------------------------
+    # 2. CONNECT TO DATABASE
+    # --------------------------------------
 
     connection = sqlite3.connect(DATABASE)
     cursor = connection.cursor()
 
     try:
 
-        for base in data["bases"]:
+        # ----------------------------------
+        # 3. LOAD PHYSICAL BASE LOCATIONS
+        # ----------------------------------
 
-            name = base["name"]
-            base_cep = str(base["base_cep"]).zfill(8)
+        print(
+            "\n2. LOADING PHYSICAL BASE LOCATIONS"
+        )
 
-            delivery_ceps = sorted(set(
-                str(cep).zfill(8)
-                for cep in base["ceps"]
-            ))
+        base_locations = load_base_locations(
+            cursor,
+            bases
+        )
 
-            print(f"\n\nBASE: {name}")
-            print("-" * 40)
+        # ----------------------------------
+        # 4. ASSIGN CEP OWNERSHIP AND FILTER
+        # ----------------------------------
 
-            # Base location
-            base_location = get_base_location(cursor, base_cep)
+        print(
+            "\n3. ASSIGNING CEP OWNERSHIP "
+            "AND APPLYING FILTERS"
+        )
 
-            if base_location:
-                print(f"Base CEP {base_cep}: FOUND")
+        (
+            assigned,
+            low_frequency,
+            tied,
+            distance_filtered,
+            distance_unavailable
+        ) = assign_cep_ownership(
+            cursor,
+            counts_by_cep,
+            base_locations
+        )
 
-                map_data["features"].append({
-                    "type": "Feature",
-                    "properties": {
-                        "name": name,
-                        "type": "base",
-                        "base_cep": base_cep
-                    },
-                    "geometry": {
-                        "type": "Point",
-                        "coordinates": base_location
-                    }
-                })
+        assigned_total = sum(
+            len(items)
+            for items in assigned.values()
+        )
 
-            else:
-                print(f"Base CEP {base_cep}: NOT FOUND")
+        print(
+            f"\nCEPs assigned to a base: "
+            f"{assigned_total:,}"
+        )
 
-            # Delivery CEP matching
-            points, matched, unmatched = get_delivery_points(
-                cursor,
-                delivery_ceps
+        print(
+            f"CEPs below minimum frequency: "
+            f"{len(low_frequency):,}"
+        )
+
+        print(
+            f"CEPs tied between bases: "
+            f"{len(tied):,}"
+        )
+
+        print(
+            f"CEPs excluded by distance: "
+            f"{len(distance_filtered):,}"
+        )
+
+        print(
+            f"CEPs excluded because distance "
+            f"could not be checked: "
+            f"{len(distance_unavailable):,}"
+        )
+
+        for name in names:
+
+            print(
+                f"    {name}: "
+                f"{len(assigned.get(name, [])):,} "
+                "assigned CEPs"
             )
 
-            print(f"Delivery CEPs submitted: {len(delivery_ceps)}")
-            print(f"Matched CEPs: {len(matched)}")
-            print(f"Unmatched CEPs: {len(unmatched)}")
-            print(f"Unique geographical points: {len(points)}")
+        # ----------------------------------
+        # 5. READ ALL ASSIGNED CEP COORDINATES
+        # ----------------------------------
 
-            # Clustering
-            # Clustering
-            clusters, noise = cluster_points(points)
+        print(
+            "\n4. READING ALL ASSIGNED CEP COORDINATES"
+        )
 
-            print(f"Clusters identified: {len(clusters)}")
-            print(f"Isolated points excluded: {noise}")
+        points_by_base = {}
+        included_ceps_by_base = {}
+        removed_ceps_by_base = {}
+        database_stats_by_base = {}
 
-            # Keep only the largest coverage cluster
-            if clusters:
-                clusters = [max(clusters, key=len)]
-                print(f"Main coverage selected: {len(clusters[0])} cells")
-            else:
-                print("No coverage clusters found.")
-                
-            # Generate one polygon per cluster
-            for index, cluster in enumerate(clusters, start=1):
+        unmatched = []
 
-                polygon = create_polygon(cluster)
+        for name in names:
 
-                if polygon is None:
-                    continue
+            assigned_items = assigned.get(name, [])
 
-                map_data["features"].append({
-                    "type": "Feature",
-                    "properties": {
-                        "name": name,
-                        "type": "coverage",
-                        "cluster": index,
-                        "cluster_points": len(cluster),
-                        "matched_ceps": len(matched),
-                        "unmatched_ceps": len(unmatched)
-                    },
-                    "geometry": polygon
-                })
+            assigned_ceps = {
+                item["cep"]
+                for item in assigned_items
+            }
 
-                print(
-                    f"Cluster {index}: "
-                    f"{len(cluster)} points - polygon created"
+            print(
+                f"\n{name}: "
+                f"{len(assigned_ceps):,} assigned CEPs"
+            )
+
+            if not assigned_ceps:
+
+                points_by_base[name] = []
+
+                included_ceps_by_base[name] = set()
+
+                removed_ceps_by_base[name] = set()
+
+                database_stats_by_base[name] = {
+                    "address_records": 0,
+                    "unique_coordinates": 0
+                }
+
+                continue
+
+            address_points, address_records = get_address_points(
+                cursor,
+                assigned_ceps
+            )
+
+            represented_ceps = set()
+
+            for point in address_points:
+
+                represented_ceps.update(
+                    point["ceps"]
                 )
 
-            if unmatched:
-                print("\nFirst 15 unmatched CEPs:")
+            missing_ceps = (
+                assigned_ceps - represented_ceps
+            )
 
-                for cep in unmatched[:15]:
-                    print(f"  {cep}")
+            assigned_item_lookup = {
+                item["cep"]: item
+                for item in assigned_items
+            }
+
+            for cep in sorted(missing_ceps):
+
+                item = assigned_item_lookup.get(cep)
+
+                unmatched.append({
+                    "cep": cep,
+                    "owner": name,
+                    "count": (
+                        item["count"]
+                        if item
+                        else 0
+                    )
+                })
+
+            points_by_base[name] = address_points
+
+            included_ceps_by_base[name] = represented_ceps
+
+            removed_ceps_by_base[name] = missing_ceps
+
+            database_stats_by_base[name] = {
+                "address_records": address_records,
+                "unique_coordinates": len(address_points)
+            }
+
+            print(
+                f"    Address records read: "
+                f"{address_records:,}"
+            )
+
+            print(
+                f"    Unique coordinates: "
+                f"{len(address_points):,}"
+            )
+
+            print(
+                f"    CEPs represented: "
+                f"{len(represented_ceps):,}"
+            )
+
+            print(
+                f"    CEPs not found in database: "
+                f"{len(missing_ceps):,}"
+            )
+
+        # ----------------------------------
+        # 6. BUILD INITIAL COVERAGE HULLS
+        # ----------------------------------
+
+        print(
+            "\n5. BUILDING INITIAL COVERAGE POLYGONS"
+        )
+
+        base_hulls = {}
+
+        for name in names:
+
+            selected_points = points_by_base[name]
+
+            if len(selected_points) < 3:
+
+                print(
+                    f"WARNING: {name} has fewer than "
+                    "3 unique coordinates. "
+                    "No initial polygon created."
+                )
+
+                continue
+
+            hull = make_coverage_geometry(
+                selected_points
+            )
+
+            if hull is None:
+
+                print(
+                    f"WARNING: Could not create coverage "
+                    f"geometry for {name}."
+                )
+
+                continue
+
+            base_hulls[name] = hull
+
+            print(
+                f"{name}: initial coverage created from "
+                f"{len(selected_points):,} coordinates | "
+                f"{len(polygon_only(hull)):,} polygon part(s)"
+            )
+
+        if not base_hulls:
+
+            raise ValueError(
+                "No coverage polygons could be created."
+            )
+
+        # ----------------------------------
+        # 7. CREATE ADDRESS-BASED OWNERSHIP
+        # ----------------------------------
+
+        print(
+            "\n6. PREPARING ADDRESS-BASED TERRITORIES"
+        )
+
+        seed_owners, tied_coordinates = (
+            build_address_seed_owners(
+                points_by_base,
+                assigned
+            )
+        )
+
+        print(
+            f"Unique address coordinates: "
+            f"{len(seed_owners):,}"
+        )
+
+        print(
+            f"Coordinates tied between bases: "
+            f"{tied_coordinates:,}"
+        )
+
+        # ----------------------------------
+        # 8. PREVENT POLYGON OVERLAP
+        # ----------------------------------
+
+        print(
+            "\n7. PREVENTING OVERLAPPING COVERAGE"
+        )
+
+        final_polygons, unassigned_cells = (
+            build_non_overlapping_coverage(
+                base_hulls,
+                seed_owners,
+                names
+            )
+        )
+
+        # ----------------------------------
+        # 8.5. FINAL BORDER CEP RECOVERY
+        # ----------------------------------
+
+        final_polygons = recover_uncovered_border_ceps(
+            final_polygons,
+            points_by_base,
+            assigned,
+            seed_owners,
+            names
+        )
+
+        # ----------------------------------
+        # 8.6. FINAL ENCLOSED COVERAGE CORRECTION
+        # ----------------------------------
+
+        final_polygons = correct_enclosed_coverage(
+            final_polygons,
+            names
+        )
+
+        if not any(
+            polygon is not None
+            and not polygon.is_empty
+            for polygon in final_polygons.values()
+        ):
+
+            raise ValueError(
+                "No final coverage polygons remain."
+            )
+
+        # ----------------------------------
+        # 9. WRITE GEOJSON
+        # ----------------------------------
+
+        print(
+            "\n8. WRITING GEOJSON"
+        )
+
+        features = []
+
+        for name in names:
+
+            polygon = final_polygons.get(name)
+
+            if polygon is None or polygon.is_empty:
+                continue
+
+            included = included_ceps_by_base[name]
+
+            removed = removed_ceps_by_base[name]
+
+            polygon_part_count = len(
+                polygon_only(polygon)
+            )
+
+            # --------------------------------------
+            # DELIVERY STATISTICS
+            # --------------------------------------
+
+            total_packages = sum(
+                item["count"]
+                for item in assigned.get(name, [])
+            )
+
+            estimated_packages_per_day = (
+                total_packages / period_days
+                if period_days > 0
+                else 0
+            )
+
+            features.append({
+                "type": "Feature",
+
+                "properties": {
+                    "name": name,
+                    "type": "coverage",
+
+                    "cep_count": len(included),
+
+                    "ceps_included": len(included),
+
+                    "ceps_removed": len(removed),
+
+                    "address_point_count": len(
+                        points_by_base[name]
+                    ),
+
+                    "cluster_count": polygon_part_count,
+
+                    "polygon_part_count": polygon_part_count,
+
+                    # No artificial two-area limit.
+                    "max_coverage_areas": MAX_COVERAGE_AREAS,
+                    
+                    "minimum_deliveries": (
+                        MINIMUM_DELIVERIES_TO_KEEP
+                    ),
+
+                    "low_frequency_max_deliveries": (
+                        LOW_FREQUENCY_MAX_DELIVERIES
+                    ),
+
+                    "low_frequency_max_distance_km": (
+                        LOW_FREQUENCY_MAX_DISTANCE_KM
+                    ),
+
+                    "period_days": period_days,
+
+                    # DELIVERY STATISTICS
+                    "total_packages": total_packages,
+
+                    "estimated_packages_per_day": round(
+                        estimated_packages_per_day,
+                        2
+                    ),
+
+                    "data_period": "2026-11-15 to 2026-11-30",
+                },
+
+                "geometry": mapping(polygon)
+            })
+
+            print(
+                f"{name}: coverage | "
+                f"{len(included):,} included CEPs | "
+                f"{len(removed):,} not found in database | "
+                f"{polygon_part_count:,} displayed area(s)"
+            )
+
+        # ----------------------------------
+        # 10. ADD PHYSICAL BASE MARKERS
+        # ----------------------------------
+
+        print(
+            "\n9. ADDING BASE MARKERS"
+        )
+
+        for name, location in base_locations.items():
+
+            features.append({
+                "type": "Feature",
+
+                "properties": {
+                    "name": name,
+                    "type": "base"
+                },
+
+                "geometry": mapping(
+                    Point(
+                        location["longitude"],
+                        location["latitude"]
+                    )
+                )
+            })
+
+        # ----------------------------------
+        # 11. SAVE GEOJSON
+        # ----------------------------------
+
+        geojson = {
+            "type": "FeatureCollection",
+            "features": features
+        }
+
+        with open(
+            OUTPUT_FILE,
+            "w",
+            encoding="utf-8"
+        ) as file:
+
+            json.dump(
+                geojson,
+                file,
+                ensure_ascii=False
+            )
+
+        # ----------------------------------
+        # 12. FINAL DIAGNOSTICS
+        # ----------------------------------
+
+        print(
+            "\n======================================"
+        )
+
+        print("MAP GENERATION COMPLETE")
+
+        print(
+            "======================================"
+        )
+
+        print(
+            f"Delivery period: {period_days} days"
+        )
+
+        print(
+            f"Minimum deliveries to keep: "
+            f"{MINIMUM_DELIVERIES_TO_KEEP}"
+        )
+
+        print(
+            f"Distance limit for "
+            f"{MINIMUM_DELIVERIES_TO_KEEP}-"
+            f"{LOW_FREQUENCY_MAX_DELIVERIES} deliveries: "
+            f"{LOW_FREQUENCY_MAX_DISTANCE_KM} km"
+        )
+
+        print(
+            "6+ deliveries: no distance restriction"
+        )
+
+        print(
+            f"Input CEPs: {len(counts_by_cep):,}"
+        )
+
+        print(
+            f"Assigned CEPs: {assigned_total:,}"
+        )
+
+        print(
+            f"Low-frequency CEPs: {len(low_frequency):,}"
+        )
+
+        print(
+            f"Tied CEPs: {len(tied):,}"
+        )
+
+        print(
+            f"Distance-filtered CEPs: "
+            f"{len(distance_filtered):,}"
+        )
+
+        print(
+            f"Distance unavailable: "
+            f"{len(distance_unavailable):,}"
+        )
+
+        print(
+            f"Unmatched CEPs: {len(unmatched):,}"
+        )
+
+        print(
+            f"Tied address coordinates: "
+            f"{tied_coordinates:,}"
+        )
+
+        print(
+            f"Unassigned Voronoi cells: "
+            f"{unassigned_cells:,}"
+        )
+
+        print(
+            f"Coverage polygons created: "
+            f"{sum(1 for p in final_polygons.values() if p is not None)}"
+        )
+
+        print(
+            f"Base markers: {len(base_locations)}"
+        )
+
+        print("\nRESULT BY BASE")
+
+        for name in names:
+
+            assigned_count = len(
+                assigned.get(name, [])
+            )
+
+            included_count = len(
+                included_ceps_by_base[name]
+            )
+
+            removed_count = len(
+                removed_ceps_by_base[name]
+            )
+
+            stats = database_stats_by_base[name]
+
+            print(f"\n{name}")
+
+            print(
+                f"    Assigned by frequency and filters: "
+                f"{assigned_count:,}"
+            )
+
+            print(
+                f"    Represented in database: "
+                f"{included_count:,}"
+            )
+
+            print(
+                f"    Not found in database: "
+                f"{removed_count:,}"
+            )
+
+            print(
+                f"    Address records: "
+                f"{stats['address_records']:,}"
+            )
+
+            print(
+                f"    Unique coordinates: "
+                f"{stats['unique_coordinates']:,}"
+            )
+
+            polygon = final_polygons.get(name)
+
+            if polygon is not None:
+
+                print(
+                    f"    Displayed polygon areas: "
+                    f"{len(polygon_only(polygon)):,}"
+                )
+
+        print(
+            f"\nSaved to: {OUTPUT_FILE}"
+        )
+
+        # ----------------------------------
+        # 13. TIE REPORT
+        # ----------------------------------
+
+        if tied:
+
+            print("\nCEPs REQUIRING TIE REVIEW")
+
+            for item in tied[:50]:
+
+                print(
+                    f"{item['cep']} | "
+                    f"{item['count']} deliveries | "
+                    f"{', '.join(item['bases'])}"
+                )
+
+        # ----------------------------------
+        # 14. LOW-FREQUENCY REPORT
+        # ----------------------------------
+
+        if low_frequency:
+
+            print("\nSAMPLE LOW-FREQUENCY CEPs")
+
+            for item in low_frequency[:20]:
+
+                print(
+                    f"{item['cep']} | "
+                    f"{item['counts']}"
+                )
+
+        # ----------------------------------
+        # 15. DISTANCE-FILTERED REPORT
+        # ----------------------------------
+
+        if distance_filtered:
+
+            print("\nSAMPLE DISTANCE-FILTERED CEPs")
+
+            for item in distance_filtered[:50]:
+
+                print(
+                    f"{item['cep']} | "
+                    f"{item['base']} | "
+                    f"{item['count']} deliveries | "
+                    f"{item['distance_km']} km"
+                )
+
+        # ----------------------------------
+        # 16. DISTANCE-UNAVAILABLE REPORT
+        # ----------------------------------
+
+        if distance_unavailable:
+
+            print(
+                "\nCEPs EXCLUDED: DISTANCE UNAVAILABLE"
+            )
+
+            for item in distance_unavailable[:30]:
+
+                print(
+                    f"{item['cep']} | "
+                    f"{item['base']} | "
+                    f"{item['count']} deliveries"
+                )
+
+        # ----------------------------------
+        # 17. UNMATCHED CEP REPORT
+        # ----------------------------------
+
+        if unmatched:
+
+            print("\nSAMPLE UNMATCHED CEPs")
+
+            for item in unmatched[:30]:
+
+                print(
+                    f"{item['cep']} | "
+                    f"{item['owner']} | "
+                    f"{item['count']} deliveries"
+                )
+
+        print("\nIMPORTANT")
+
+        print(
+            "CEP ownership is determined exclusively "
+            "by highest delivery frequency."
+        )
+
+        print(
+            "CEPs with only 1 delivery are excluded."
+        )
+
+        print(
+            "CEPs with 2-5 deliveries must be within "
+            f"{LOW_FREQUENCY_MAX_DISTANCE_KM} km "
+            "of their winning base."
+        )
+
+        print(
+            "CEPs with 6 or more deliveries are kept "
+            "regardless of distance."
+        )
+
+        print(
+            "A distance-filtered CEP is never reassigned."
+        )
+
+        print(
+            "Tied highest-frequency CEPs remain unassigned."
+        )
+
+        print(
+            "No clustering or largest-cluster selection "
+            "is applied."
+        )
+
+        print(
+            "All available CNEFE coordinates for assigned "
+            "CEPs are used as address reference points."
+        )
+
+        print(
+            "Coverage overlap is resolved using the "
+            "ownership of delivery-address coordinates."
+        )
+
+        print(
+            "Physical base locations do not determine "
+            "coverage boundaries."
+        )
+
+        print(
+            "No maximum polygon-area limit is applied."
+        )
+
+        print(
+            "Tied address coordinates are left unassigned."
+        )
 
     finally:
+
         connection.close()
-
-    # Save geographical data
-    OUTPUT_FILE.write_text(
-        json.dumps(map_data, ensure_ascii=False),
-        encoding="utf-8"
-    )
-
-    print("\n======================================")
-    print("MAP DATA GENERATED")
-    print("======================================")
-    print(f"Total map features: {len(map_data['features'])}")
-    print(f"Output: {OUTPUT_FILE}")
 
 
 if __name__ == "__main__":

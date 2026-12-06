@@ -21,7 +21,7 @@ const colors = [
 ];
 
 // Load generated geographical data
-fetch("dados.json")
+fetch("dados.json", { cache: "no-store" })
     .then(response => {
         if (!response.ok) {
             throw new Error("Could not load dados.json");
@@ -31,7 +31,6 @@ fetch("dados.json")
     .then(data => {
 
         const bounds = [];
-
         const baseColors = {};
         let colorIndex = 0;
 
@@ -61,10 +60,7 @@ fetch("dados.json")
                     fillOpacity: 1
                 }).addTo(map);
 
-                marker.bindPopup(`
-                    <strong>${name}</strong><br>
-                    Base CEP: ${properties.base_cep}
-                `);
+                marker.bindPopup(`<strong>${name}</strong>`);
 
                 bounds.push(latLng);
             }
@@ -82,9 +78,25 @@ fetch("dados.json")
                 }).addTo(map);
 
                 polygon.bindPopup(`
-                    <strong>${name}</strong><br>
-                    Matched CEPs: ${properties.matched_ceps}<br>
-                    Unmatched CEPs: ${properties.unmatched_ceps}
+                    <div style="min-width: 220px; line-height: 1.7;">
+                        <strong style="font-size: 16px;">${name}</strong>
+                        <hr style="margin: 6px 0;">
+
+                        <strong>Coverage</strong><br>
+                        CEPs included: ${(properties.ceps_included ?? 0).toLocaleString()}<br>
+                        CEPs not found in database: ${(properties.ceps_removed ?? 0).toLocaleString()}<br>
+
+                        <hr style="margin: 6px 0;">
+
+                        <strong>Delivery estimates</strong><br>
+                        Total packages: ${(properties.total_packages ?? 0).toLocaleString()}<br>
+                        Average packages per day: ${(properties.estimated_packages_per_day ?? 0).toLocaleString()}<br>
+
+                        <hr style="margin: 6px 0;">
+
+                        <strong>Data period:</strong><br>
+                        ${properties.data_period ?? "Not specified"}
+                    </div>
                 `);
 
                 const polygonBounds = polygon.getBounds();
