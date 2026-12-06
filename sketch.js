@@ -21,7 +21,7 @@ const colors = [
 ];
 
 // Load generated geographical data
-fetch("dados.json", { cache: "no-store" })
+fetch("dados.json")
     .then(response => {
         if (!response.ok) {
             throw new Error("Could not load dados.json");
@@ -93,8 +93,7 @@ fetch("dados.json", { cache: "no-store" })
                         Average packages per day: ${(properties.estimated_packages_per_day ?? 0).toLocaleString()}<br>
 
                         <hr style="margin: 6px 0;">
-
-                        <strong>Data period:</strong><br>
+                        
                         ${properties.data_period ?? "Not specified"}
                     </div>
                 `);

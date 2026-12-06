@@ -14,7 +14,7 @@ from shapely.geometry import (
 )
 from shapely import concave_hull, STRtree, make_valid
 from shapely.ops import unary_union, voronoi_diagram
-
+from shapely.prepared import prep
 
 # ==========================================
 # SETTINGS
@@ -908,6 +908,10 @@ def build_non_overlapping_coverage(
 # FINAL BORDER CEP RECOVERY
 # ==========================================
 
+# ==========================================
+# FINAL BORDER CEP RECOVERY
+# ==========================================
+
 def recover_uncovered_border_ceps(
     final_polygons,
     points_by_base,
@@ -916,151 +920,171 @@ def recover_uncovered_border_ceps(
     names
 ):
     """
-    Final recovery step.
+    Optimized final border recovery.
 
-    1. Find assigned CEP address points outside all polygons.
-    2. Only consider points close to existing coverage.
-    3. Preserve the CEP's existing base ownership.
-    4. Add a small area around the uncovered address point.
-    5. Never overwrite coverage already belonging to another base.
-
-    Does not change CEP ownership or the original geometry cleanup.
+    - Preserves existing CEP ownership.
+    - Uses spatial filtering before exact distance checks.
+    - Collects patches in batches.
+    - Performs geometry unions once per base.
+    - Protects previously occupied coverage.
     """
 
     print("\n======================================")
     print("FINAL BORDER CEP RECOVERY")
     print("======================================")
 
-    # Combine all existing polygons.
-    occupied = unary_union([
+    from time import perf_counter
+
+    start_time = perf_counter()
+
+    # Combine existing coverage once.
+    occupied_parts = [
         polygon
         for polygon in final_polygons.values()
         if polygon is not None and not polygon.is_empty
-    ])
+    ]
+
+    if not occupied_parts:
+        print("No existing coverage available.")
+        return final_polygons
+
+    occupied = unary_union(occupied_parts)
+
+    if not occupied.is_valid:
+        occupied = make_valid(occupied)
 
     recovered_counts = defaultdict(int)
 
     for name in names:
+
+        base_start = perf_counter()
 
         points = points_by_base.get(name, [])
 
         if not points:
             continue
 
-        # CEPs already assigned to this base.
         owned_ceps = {
             item["cep"]
             for item in assigned.get(name, [])
         }
 
-        recovered_areas = []
+        # Prepare existing coverage for faster point tests.
+        prepared_occupied = prep(occupied)
+
+        # Broad spatial filter: only points within
+        # the maximum recovery distance are considered.
+        nearby_geometry = occupied.buffer(
+            BORDER_RECOVERY_MAX_DISTANCE
+        )
+
+        candidate_buffers = []
 
         for point_data in points:
 
-            lon = point_data["longitude"]
-            lat = point_data["latitude"]
+            coordinate = (
+                point_data["longitude"],
+                point_data["latitude"]
+            )
 
-            coordinate = (lon, lat)
-
-            # Only recover coordinates whose existing
-            # address-seed ownership is this base.
+            # Preserve existing address ownership.
             if seed_owners.get(coordinate) != name:
                 continue
 
-            # Confirm that this point represents at least
-            # one CEP already assigned to this base.
             if not point_data["ceps"].intersection(owned_ceps):
                 continue
 
-            point = Point(lon, lat)
+            point = Point(*coordinate)
 
-            # Already covered by any base.
-            if occupied.covers(point):
+            # Already covered by an existing base.
+            if prepared_occupied.covers(point):
                 continue
 
-            # Do not recover distant uncovered points.
-            distance = occupied.distance(point)
-
-            if distance > BORDER_RECOVERY_MAX_DISTANCE:
+            # Fast preliminary spatial filter.
+            if not nearby_geometry.covers(point):
                 continue
 
-            # Create a small patch around this address.
-            candidate = point.buffer(
-                BORDER_RECOVERY_BUFFER
+            # Exact distance check: preserve the original rule.
+            if occupied.distance(point) > BORDER_RECOVERY_MAX_DISTANCE:
+                continue
+
+            candidate_buffers.append(
+                point.buffer(BORDER_RECOVERY_BUFFER)
             )
-
-            # Keep only the portion not already covered.
-            patch = candidate.difference(occupied)
-
-            if patch.is_empty:
-                continue
-
-            if not patch.is_valid:
-                patch = make_valid(patch)
-
-            if patch.is_empty:
-                continue
-
-            recovered_areas.append(patch)
 
             recovered_counts[name] += 1
 
-            # Immediately protect this recovered area
-            # from being assigned to another base.
-            occupied = unary_union([
-                occupied,
-                patch
+        if not candidate_buffers:
+            print(
+                f"{name}: 0 border address points recovered "
+                f"({perf_counter() - base_start:.2f}s)"
+            )
+            continue
+
+        # Combine all candidate patches in one operation.
+        recovery_geometry = unary_union(candidate_buffers)
+
+        # Remove any portion already occupied by another base.
+        recovery_geometry = recovery_geometry.difference(occupied)
+
+        if recovery_geometry.is_empty:
+            recovered_counts[name] = 0
+            continue
+
+        if not recovery_geometry.is_valid:
+            recovery_geometry = make_valid(recovery_geometry)
+
+        # Merge recovered coverage with this base.
+        current = final_polygons.get(name)
+
+        if current is not None and not current.is_empty:
+
+            final_geometry = unary_union([
+                current,
+                recovery_geometry
             ])
 
-        
-        # Add this base's recovered areas to its polygon.
-        if recovered_areas:
+        else:
 
-            recovery_geometry = unary_union(
-                recovered_areas
-            )
+            final_geometry = recovery_geometry
 
-            current = final_polygons.get(name)
+        # Smooth only once, after all patches are merged.
+        final_geometry = (
+            final_geometry
+            .buffer(0.0005)
+            .buffer(-0.0005)
+        )
 
-            if current is not None:
-                final_polygons[name] = unary_union([
-                    current,
-                    recovery_geometry
-                ])
-            else:
-                final_polygons[name] = recovery_geometry
+        if not final_geometry.is_valid:
+            final_geometry = make_valid(final_geometry)
 
-            if not final_polygons[name].is_valid:
-                final_polygons[name] = make_valid(
-                    final_polygons[name]
-                )
+        final_polygons[name] = unary_union(
+            polygon_only(final_geometry)
+        )
 
-            # Smooth narrow connections and merge nearby patches.
-            final_polygons[name] = (
-                final_polygons[name]
-                .buffer(0.0005)
-                .buffer(-0.0005)
-            )
+        # Update occupied coverage once per base.
+        # This protects recovered areas from later bases.
+        occupied = unary_union([
+            occupied,
+            recovery_geometry
+        ])
 
-            if not final_polygons[name].is_valid:
-                final_polygons[name] = make_valid(
-                    final_polygons[name]
-                )
-
-            final_polygons[name] = unary_union(
-                polygon_only(final_polygons[name])
-            )
+        if not occupied.is_valid:
+            occupied = make_valid(occupied)
 
         print(
             f"{name}: "
             f"{recovered_counts[name]:,} "
-            "border address points recovered"
+            f"border address points recovered "
+            f"({perf_counter() - base_start:.2f}s)"
         )
 
-    print("\nBorder CEP recovery completed.")
+    print(
+        f"\nBorder recovery completed in "
+        f"{perf_counter() - start_time:.2f} seconds."
+    )
 
     return final_polygons
-
 
 # ==========================================
 # FINAL ENCLOSED COVERAGE CORRECTION
