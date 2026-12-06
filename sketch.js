@@ -20,6 +20,18 @@ const colors = [
     "#db2777"
 ];
 
+// Number formatting
+function formatNumber(value) {
+    return (value ?? 0).toLocaleString("en-US");
+}
+
+function formatDecimal(value) {
+    return (value ?? 0).toLocaleString("en-US", {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2
+    });
+}
+
 // Load generated geographical data
 fetch("dados.json")
     .then(response => {
@@ -68,6 +80,18 @@ fetch("dados.json")
             // Coverage polygon
             if (properties.type === "coverage") {
 
+                const cepRanges = properties.cep_ranges ?? [];
+
+                const cepRangesHtml = cepRanges.length
+                    ? cepRanges.map(range => {
+                        const start = range.start.slice(0, 5) + "-" + range.start.slice(5);
+                        const end = range.end.slice(0, 5) + "-" + range.end.slice(5);
+
+                        return `${start} – ${end}`;
+                    }).join("<br>")
+                    : "Not available";
+
+                    
                 const polygon = L.geoJSON(feature, {
                     style: {
                         color: color,
@@ -78,22 +102,37 @@ fetch("dados.json")
                 }).addTo(map);
 
                 polygon.bindPopup(`
-                    <div style="min-width: 220px; line-height: 1.7;">
+                    <div style="min-width: 240px; line-height: 1.7;">
                         <strong style="font-size: 16px;">${name}</strong>
                         <hr style="margin: 6px 0;">
 
                         <strong>Coverage</strong><br>
-                        CEPs included: ${(properties.ceps_included ?? 0).toLocaleString()}<br>
-                        CEPs not found in database: ${(properties.ceps_removed ?? 0).toLocaleString()}<br>
+                        CEPs included: ${formatNumber(properties.ceps_included)}<br>
+                        CEPs not found in database: ${formatNumber(properties.ceps_removed)}<br>
+                        CEPs not from this base: ${formatNumber(properties.ceps_not_from_base)}<br>
 
+                        <br>
+                        <strong>CEP delivery ranges</strong><br>
+                        ${cepRangesHtml}<br>
+                        
                         <hr style="margin: 6px 0;">
 
                         <strong>Delivery estimates</strong><br>
-                        Total packages: ${(properties.total_packages ?? 0).toLocaleString()}<br>
-                        Average packages per day: ${(properties.estimated_packages_per_day ?? 0).toLocaleString()}<br>
+                        Total packages: 
+                        ${formatNumber(properties.total_packages)}
+                        – 
+                        ${formatNumber(properties.actual_total_packages)}<br>
+
+                        Packages per day:
+                        ${formatDecimal(properties.estimated_packages_per_day)}
+                        –
+                        ${formatDecimal(properties.actual_packages_per_day)}<br>
+
+                        Additional packages:
+                        ${formatNumber(properties.packages_from_other_base_ceps)}<br>
 
                         <hr style="margin: 6px 0;">
-                        
+
                         ${properties.data_period ?? "Not specified"}
                     </div>
                 `);

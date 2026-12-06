@@ -12,6 +12,8 @@ Enter:
 2. Base location CEP
 3. Paste delivery CEP list
 4. Press `Ctrl + Z`, then `Enter` to finish.
+5. Paste delivery CEP frequency list
+6. Press `Ctrl + Z`, then `Enter` to finish.
 
 ## 2. Generate the map
 

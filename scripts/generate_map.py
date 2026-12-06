@@ -44,7 +44,7 @@ MINIMUM_DELIVERIES_TO_KEEP = 2
 
 LOW_FREQUENCY_MAX_DELIVERIES = 5
 
-LOW_FREQUENCY_MAX_DISTANCE_KM = 50
+LOW_FREQUENCY_MAX_DISTANCE_KM = 25
 
 # 6+ deliveries: no distance restriction.
 
@@ -93,6 +93,64 @@ def normalize_cep(value):
 
     return digits
 
+
+def get_cep_ranges(assigned_items):
+    """
+    Group assigned CEPs into 10,000-number blocks.
+    Merge consecutive blocks into larger continuous ranges.
+    Missing blocks create separate ranges.
+    """
+
+    # Identify the 10,000-CEP blocks that contain
+    # at least one CEP assigned to this base.
+    blocks = set()
+
+    for item in assigned_items:
+
+        cep = normalize_cep(item["cep"])
+
+        if cep is None:
+            continue
+
+        block_start = (int(cep) // 10000) * 10000
+
+        blocks.add(block_start)
+
+    if not blocks:
+        return []
+
+    # Sort the unique blocks.
+    sorted_blocks = sorted(blocks)
+
+    ranges = []
+
+    start = sorted_blocks[0]
+    previous = start
+
+    # Merge consecutive 10,000-CEP blocks.
+    for block in sorted_blocks[1:]:
+
+        if block == previous + 10000:
+
+            previous = block
+
+        else:
+
+            ranges.append({
+                "start": f"{start:08d}",
+                "end": f"{previous + 9999:08d}"
+            })
+
+            start = block
+            previous = block
+
+    # Add the final range.
+    ranges.append({
+        "start": f"{start:08d}",
+        "end": f"{previous + 9999:08d}"
+    })
+
+    return ranges
 
 # ==========================================
 # DISTANCE CALCULATION
@@ -1383,6 +1441,13 @@ def main():
             base_locations
         )
 
+        # Record the final owner of each assigned CEP.
+        assigned_owner_by_cep = {
+            item["cep"]: name
+            for name, items in assigned.items()
+            for item in items
+        }
+
         assigned_total = sum(
             len(items)
             for items in assigned.values()
@@ -1685,9 +1750,50 @@ def main():
             # DELIVERY STATISTICS
             # --------------------------------------
 
+            # Lower limit: packages from CEPs currently
+            # assigned to this base.
             total_packages = sum(
                 item["count"]
                 for item in assigned.get(name, [])
+            )
+
+            # Find CEPs originally listed under this base
+            # but assigned to a different base.
+            ceps_not_from_base = {
+                cep
+                for cep, base_counts in counts_by_cep.items()
+                if (
+                    name in base_counts
+                    and assigned_owner_by_cep.get(cep) is not None
+                    and assigned_owner_by_cep[cep] != name
+                )
+            }
+
+            # Count the packages originally reported by this base
+            # for those CEPs.
+            packages_from_other_base_ceps = sum(
+                counts_by_cep[cep][name]
+                for cep in ceps_not_from_base
+            )
+
+            # Upper limit: current total plus packages from
+            # CEPs assigned to other bases.
+            actual_total_packages = (
+                total_packages
+                + packages_from_other_base_ceps
+            )
+
+            # Daily averages.
+            estimated_packages_per_day = (
+                total_packages / period_days
+                if period_days > 0
+                else 0
+            )
+
+            actual_packages_per_day = (
+                actual_total_packages / period_days
+                if period_days > 0
+                else 0
             )
 
             estimated_packages_per_day = (
@@ -1706,6 +1812,8 @@ def main():
                     "cep_count": len(included),
 
                     "ceps_included": len(included),
+
+                    "cep_ranges": get_cep_ranges(assigned.get(name, [])),
 
                     "ceps_removed": len(removed),
 
@@ -1734,11 +1842,27 @@ def main():
 
                     "period_days": period_days,
 
-                    # DELIVERY STATISTICS
+                    # Package range
                     "total_packages": total_packages,
 
+                    "actual_total_packages": actual_total_packages,
+
+                    "packages_from_other_base_ceps": (
+                        packages_from_other_base_ceps
+                    ),
+
+                    "ceps_not_from_base": len(
+                        ceps_not_from_base
+                    ),
+
+                    # Daily package range
                     "estimated_packages_per_day": round(
                         estimated_packages_per_day,
+                        2
+                    ),
+
+                    "actual_packages_per_day": round(
+                        actual_packages_per_day,
                         2
                     ),
 
